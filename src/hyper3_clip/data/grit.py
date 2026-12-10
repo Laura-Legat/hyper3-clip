@@ -32,6 +32,7 @@ from __future__ import annotations
 import copy
 import glob
 import hashlib
+import html
 import random
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -106,9 +107,9 @@ class ProcessedGritDataset(IterableDataset):
         sample_key = _as_text(sample.get("__key__", ""))
         return {
             "image": self._transform_image(sample["child.jpg"], sample_key, "child"),
-            "caption": _as_text(sample["child.txt"]),
+            "caption": _clean_text(_as_text(sample["child.txt"])),
             "part_images": [self._transform_image(sample[f"{key}.jpg"], sample_key, key) for key in parent_keys],
-            "part_texts": [_as_text(sample[f"{key}.txt"]) for key in parent_keys],
+            "part_texts": [_clean_text(_as_text(sample[f"{key}.txt"])) for key in parent_keys],
             "key": sample_key,
         }
 
@@ -145,6 +146,19 @@ def _expand_tarfiles(tarfiles: Sequence[str]) -> list[str]:
 
 def _as_text(value: Any) -> str:
     return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+
+
+def _clean_text(text: str) -> str:
+    """Repair mojibake and HTML entities, as the MERU/HyCoCLIP tokenizer does first.
+
+    Baseline protocol (REPRO_CHECKLIST 1.5, fix F3). Applied before query
+    construction, which keeps its own splitting rules. Whitespace collapse and
+    lower case are left to the tokenizer's normalizer: the sentence splitter
+    also cuts at line breaks, so collapsing whitespace here would change it.
+    """
+    import ftfy
+
+    return html.unescape(html.unescape(ftfy.fix_text(text)))
 
 
 def _as_image(value: Any) -> Any:

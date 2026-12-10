@@ -1,9 +1,10 @@
 """The Hyper3-CLIP training loop (paper Sec. 4, "Training details").
 
 One optimizer step is: zero grads -> set the LR for this step index -> move the
-batch to the device -> fp16 autocast forward -> ``loss / grad_accum`` ->
-``scaler.scale(loss).backward()`` -> unscale, clip to ``max_grad_norm`` -> step
--> update.  The objective itself is evaluated in float32, and the query pooling
+batch to the device -> autocast forward in ``training.amp_dtype`` (bf16 by
+default; the GradScaler is enabled only for fp16) -> ``loss / grad_accum`` ->
+``scaler.scale(loss).backward()`` -> unscale, measure the gradient norm without
+clipping -> step -> update.  The objective itself is evaluated in float32, and the query pooling
 and every Lorentz operation disable autocast explicitly, so only the encoder
 towers actually run in half precision.
 
@@ -124,6 +125,7 @@ class Trainer:
             betas=config.training.betas,
             eps=config.optimizer.eps,
             no_decay_params=config.optimizer.no_decay_params,
+            decay_gains_biases=config.optimizer.decay_gains_biases,
         )
         self.scheduler = CosineWithWarmup(
             self.optimizer,
@@ -131,11 +133,15 @@ class Trainer:
             total_steps=config.training.cosine_horizon,
             base_lr=config.training.lr,
         )
-        self.scaler = torch.amp.GradScaler(self.device.type, enabled=bool(config.training.amp))
+        self.scaler = torch.amp.GradScaler(
+            self.device.type,
+            enabled=bool(config.training.amp) and config.training.amp_dtype == "float16",
+        )
         self.output_dir = Path(config.output_dir)
         self.logger = JsonlLogger(self.output_dir / "train_log.jsonl")
         self._wandb_run = wandb_run
         self.step = 0
+        self.amp_skipped_total = 0
 
     # -- lifecycle --------------------------------------------------------
     def resume(self) -> int:
@@ -187,23 +193,28 @@ class Trainer:
         batch = {key: value.to(self.device, non_blocking=non_blocking) for key, value in batch.items()}
         # The objective is evaluated inside the (DDP-wrapped) forward; see
         # Hyper3CLIP.forward for why it cannot run outside the wrapper.
-        with torch.autocast(device_type=self.device.type, dtype=torch.float16, enabled=bool(training.amp)):
+        amp_dtype = getattr(torch, training.amp_dtype)
+        with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=bool(training.amp)):
             losses = self.model(batch, step=self.step, return_loss=True)
-        (self.scaler.scale(losses["loss"] / accum)).backward()
+        scaler, optimizer, model = self.scaler, self.optimizer, self.model
+        loss = losses["loss"] / accum
+        scaler.scale(loss).backward()
 
         if (micro_step + 1) % accum != 0:
             return losses, None
 
-        grad_norm: float | None = None
-        if training.max_grad_norm > 0:
-            self.scaler.unscale_(self.optimizer)
-            grad_norm = float(
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), training.max_grad_norm).detach().cpu().item()
-            )
-        self.scaler.step(self.optimizer)
-        self.scaler.update()
+        # REPRO_CHECKLIST 6.2 snippet (fix F14), unchanged apart from variable names.
+        scaler.unscale_(optimizer)  # no-op when the scaler is disabled (bf16); in fp16, step() will not unscale again
+        grad_norm = torch.nn.utils.clip_grad_norm_(  # returns the norm, clips nothing
+            model.parameters(), max_norm=float("inf"),
+            error_if_nonfinite=not scaler.is_enabled(),  # bf16: a non-finite gradient stops the run instead of reaching AdamW
+        )
+        scale_before = scaler.get_scale()
+        scaler.step(optimizer)  # bf16: always optimizer.step(); fp16: skipped on overflow
+        scaler.update()
+        self.amp_skipped_total += int(scaler.get_scale() < scale_before)  # stays 0 in bf16; in fp16 the scale only drops on a skipped step
         self.step += 1
-        return losses, grad_norm
+        return losses, float(grad_norm)
 
     def fit(self, dataloader: DataLoader) -> int:
         """Run until ``training.total_steps``, logging and checkpointing on the way."""
@@ -247,6 +258,7 @@ class Trainer:
             "step": self.step,
             "lr": self.optimizer.param_groups[0]["lr"],
             "grad_norm": grad_norm,
+            "amp_skipped_total": self.amp_skipped_total,
             "step_time_seconds": step_seconds,
             "samples_per_second": batch_global / max(step_seconds, 1e-12),
             "samples_seen": self.step * batch_global,
@@ -280,6 +292,9 @@ def _scalar(value: Tensor) -> float | int:
 def run_training(config: RunConfig) -> int:
     """Run one training job end to end: init, resume, fit, final checkpoint."""
     init_distributed()
+    # REPRO_CHECKLIST 5.3 (fix F13).
+    torch.backends.cudnn.benchmark = True
+    torch.backends.cudnn.deterministic = False
     try:
         output_dir = Path(config.output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)

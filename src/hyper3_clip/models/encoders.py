@@ -21,13 +21,31 @@ trained with it; see ``docs/method.md``.
 
 from __future__ import annotations
 
+import timm
 import torch
 from torch import Tensor, nn
 
-__all__ = ["TextEncoder", "VisionEncoder", "apply_sincos2d_pos_embed"]
+__all__ = ["TextEncoder", "VisionEncoder", "apply_sincos2d_pos_embed", "vit_small_mocov3_patch16_224"]
 
 _GLOBAL_POOL_CHOICES = frozenset({"avg", "token"})
 _NORM_LAYER_CHOICES = frozenset({"default", "layer_norm"})
+
+
+@timm.models.register_model
+def vit_small_mocov3_patch16_224(**kwargs):
+    """Small ViT used by MoCo-v3, MERU and HyCoCLIP: 12 heads instead of timm's 6.
+
+    Same definition as HyCoCLIP ``hycoclip/encoders/image_encoders.py``
+    (baseline protocol, REPRO_CHECKLIST 2.1, fix F5).
+    """
+    return timm.models.vision_transformer._create_vision_transformer(
+        "vit_small_patch16_224",
+        patch_size=16,
+        embed_dim=384,
+        depth=12,
+        num_heads=12,
+        **kwargs,
+    )
 
 
 class VisionEncoder(nn.Module):
@@ -53,8 +71,6 @@ class VisionEncoder(nn.Module):
             raise ValueError("global_pool must be 'avg' or 'token'")
         if norm_layer not in (None, *_NORM_LAYER_CHOICES):
             raise ValueError("norm_layer must be None, 'default', or 'layer_norm'")
-
-        import timm
 
         kwargs: dict[str, object] = {
             "pretrained": False,
@@ -98,12 +114,15 @@ class TextEncoder(nn.Module):
     the fused forward.
     """
 
-    def __init__(self, model_name: str) -> None:
+    def __init__(self, model_name: str, hidden_act: str | None = None) -> None:
+        """``hidden_act`` overrides the config's activation (``None`` keeps it,
+        ``quick_gelu`` for CLIP-B/32); the baseline protocol uses ``gelu`` (fix F6)."""
         super().__init__()
         from transformers import AutoTokenizer, CLIPTextConfig, CLIPTextModel
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        self.backbone = CLIPTextModel(CLIPTextConfig.from_pretrained(model_name))
+        overrides = {} if hidden_act is None else {"hidden_act": hidden_act}
+        self.backbone = CLIPTextModel(CLIPTextConfig.from_pretrained(model_name, **overrides))
         self.output_dim: int = int(self.backbone.config.hidden_size)
 
     def forward(self, input_ids: Tensor, attention_mask: Tensor) -> Tensor:

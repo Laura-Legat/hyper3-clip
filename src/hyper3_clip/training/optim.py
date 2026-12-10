@@ -33,9 +33,14 @@ __all__ = ["CosineWithWarmup", "build_optimizer", "parameter_counts", "split_par
 
 
 def split_parameter_groups(
-    model: nn.Module, no_decay_params: Iterable[str] = ()
+    model: nn.Module, no_decay_params: Iterable[str] = (), decay_gains_biases: bool = False
 ) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
-    """Return ``(decay, no_decay)`` trainable parameter lists."""
+    """Return ``(decay, no_decay)`` trainable parameter lists.
+
+    With ``decay_gains_biases=True`` (baseline protocol, REPRO_CHECKLIST 3.3,
+    fix F9) only 0-dim scalars and the listed names skip weight decay; biases
+    and norm gains are decayed like every other tensor, as in MERU/HyCoCLIP.
+    """
     no_decay_names = set(no_decay_params)
     decay: list[nn.Parameter] = []
     no_decay: list[nn.Parameter] = []
@@ -43,7 +48,11 @@ def split_parameter_groups(
         if not param.requires_grad:
             continue
         leaf = name.split(".")[-1]
-        if param.ndim < 2 or leaf in no_decay_names or leaf == "bias" or "norm" in name.lower():
+        if decay_gains_biases:
+            skip_decay = param.ndim == 0 or leaf in no_decay_names
+        else:
+            skip_decay = param.ndim < 2 or leaf in no_decay_names or leaf == "bias" or "norm" in name.lower()
+        if skip_decay:
             no_decay.append(param)
         else:
             decay.append(param)
@@ -58,9 +67,10 @@ def build_optimizer(
     betas: Sequence[float] = (0.9, 0.98),
     eps: float = 1e-8,
     no_decay_params: Iterable[str] = (),
+    decay_gains_biases: bool = False,
 ) -> AdamW:
     """Build the two-group AdamW described in the module docstring."""
-    decay, no_decay = split_parameter_groups(model, no_decay_params)
+    decay, no_decay = split_parameter_groups(model, no_decay_params, decay_gains_biases)
     return AdamW(
         [
             {"params": decay, "weight_decay": float(weight_decay)},

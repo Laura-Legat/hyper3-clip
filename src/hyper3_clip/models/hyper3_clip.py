@@ -97,6 +97,13 @@ class Hyper3CLIPConfig:
     query_mlp_ratio: float = 4.0
     query_pooling_mode: Literal["conditioned", "mean"] = "conditioned"
     query_parent_mode: Literal["true", "shuffled"] = "true"
+    #: Baseline-protocol switches; the defaults keep the released model, so its
+    #: checkpoints still load. ``text_hidden_act="gelu"`` (fix F6),
+    #: ``proj_bias=False`` (F7) and ``meru_init=True`` (F8) give MERU/HyCoCLIP's
+    #: text activation, bias-free projections and initialisation.
+    text_hidden_act: str = "quick_gelu"
+    proj_bias: bool = True
+    meru_init: bool = False
     objective: ObjectiveConfig = field(default_factory=ObjectiveConfig)
     image_size: int = 224
     max_text_length: int = 77
@@ -174,11 +181,13 @@ class Hyper3CLIP(nn.Module):
             use_sincos2d_pos=cfg.vision_sincos2d_pos,
             norm_layer=cfg.vision_norm_layer,
         )
-        self.text_encoder = TextEncoder(cfg.text_model_name)
+        self.text_encoder = TextEncoder(cfg.text_model_name, hidden_act=cfg.text_hidden_act)
         self.tokenizer = self.text_encoder.tokenizer
 
-        self.image_proj = nn.Linear(self.vision_encoder.output_dim, cfg.embed_dim)
-        self.text_proj = nn.Linear(self.text_encoder.output_dim, cfg.embed_dim)
+        self.image_proj = nn.Linear(self.vision_encoder.output_dim, cfg.embed_dim, bias=cfg.proj_bias)
+        self.text_proj = nn.Linear(self.text_encoder.output_dim, cfg.embed_dim, bias=cfg.proj_bias)
+        if cfg.meru_init:
+            self._apply_meru_init()
 
         self.query_pooling: QueryConditionedPooling | None = None
         if cfg.query_pooling:
@@ -204,6 +213,44 @@ class Hyper3CLIP(nn.Module):
         self.curv_max = cfg.curv_init * 10.0
 
         self.objective = Hyper3CLIPObjective(cfg.objective)
+
+    def _apply_meru_init(self) -> None:
+        """Re-initialise the text tower and projections like MERU/HyCoCLIP (fix F8).
+
+        HyCoCLIP ``encoders/text_encoders.py:117-126`` and ``models.py:61-63``:
+        token embedding std 0.02, position embedding std 0.01, attention
+        in-projection std ``W^-0.5``, attention out-projection and MLP out std
+        ``(2 W L)^-0.5``, MLP in std ``(2 W)^-0.5``, projections std
+        ``width^-0.5``. Attention biases stay zero, as ``nn.MultiheadAttention``
+        sets them; the MLP biases get ``nn.Linear``'s default
+        ``U(-1/sqrt(fan_in), 1/sqrt(fan_in))``, because HyCoCLIP never
+        re-initialises them (HF zeroes them). The ViT keeps timm's default
+        initialisation, as in HyCoCLIP.
+        """
+        with torch.no_grad():
+            nn.init.normal_(self.image_proj.weight, std=self.vision_encoder.output_dim**-0.5)
+            nn.init.normal_(self.text_proj.weight, std=self.text_encoder.output_dim**-0.5)
+            for proj in (self.image_proj, self.text_proj):
+                if proj.bias is not None:
+                    nn.init.zeros_(proj.bias)
+
+            backbone = self.text_encoder.backbone
+            text = getattr(backbone, "text_model", backbone)
+            width = int(backbone.config.hidden_size)
+            layers = int(backbone.config.num_hidden_layers)
+            out_std = (2 * width * layers) ** -0.5
+            nn.init.normal_(text.embeddings.token_embedding.weight, std=0.02)
+            nn.init.normal_(text.embeddings.position_embedding.weight, std=0.01)
+            for layer in text.encoder.layers:
+                attn = layer.self_attn
+                for proj in (attn.q_proj, attn.k_proj, attn.v_proj):
+                    nn.init.normal_(proj.weight, std=width**-0.5)
+                nn.init.normal_(attn.out_proj.weight, std=out_std)
+                nn.init.normal_(layer.mlp.fc1.weight, std=(2 * width) ** -0.5)
+                nn.init.normal_(layer.mlp.fc2.weight, std=out_std)
+                for fc in (layer.mlp.fc1, layer.mlp.fc2):
+                    bound = fc.in_features**-0.5
+                    nn.init.uniform_(fc.bias, -bound, bound)
 
     # -- geometry ---------------------------------------------------------
     @property
@@ -373,6 +420,8 @@ class Hyper3CLIP(nn.Module):
             "global_logit_scale": self.global_logit_scale.exp().detach(),
             "local_logit_scale": self.local_logit_scale.exp().detach(),
             "global_local_logit_scale": self.global_local_logit_scale.exp().detach(),
+            "visual_alpha": self.visual_alpha.exp().detach(),
+            "textual_alpha": self.textual_alpha.exp().detach(),
         }
 
     def logit_scales(self) -> dict[str, Tensor]:

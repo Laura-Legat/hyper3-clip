@@ -25,6 +25,7 @@ dependencies = [
   # removed the CLIPTextModel.text_model wrapper, which the checkpoint remapper
   # handles for weights written under 4.x.
   "transformers>=5.0,<6",
+  "ftfy",
   "safetensors",
   "torchvision",
   "pillow",

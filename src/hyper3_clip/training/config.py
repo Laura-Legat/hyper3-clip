@@ -80,6 +80,11 @@ class TrainingConfig:
     betas: tuple[float, float] = (0.9, 0.98)
     warmup_steps: int = 4000
     amp: bool = True
+    #: Training autocast dtype (REPRO_CHECKLIST 4.1, fix F11). ``"float16"``
+    #: also enables the GradScaler (upstream recipe); ``"bfloat16"`` disables it.
+    amp_dtype: str = "bfloat16"
+    #: Unused since fix F14: the step only measures the gradient norm and
+    #: never clips. Kept so existing configs still load.
     max_grad_norm: float = 1.0
     log_interval: int = 20
     ckpt_interval: int = 10_000
@@ -101,6 +106,8 @@ class TrainingConfig:
             raise ValueError("training.grad_accum_steps must be >= 1")
         if self.warmup_steps < 0:
             raise ValueError("training.warmup_steps must be non-negative")
+        if self.amp_dtype not in ("bfloat16", "float16"):
+            raise ValueError("training.amp_dtype must be 'bfloat16' or 'float16'")
 
     @property
     def cosine_horizon(self) -> int:
@@ -114,6 +121,8 @@ class OptimizerConfig:
 
     no_decay_params: tuple[str, ...] = DEFAULT_NO_DECAY_PARAMS
     eps: float = 1e-8
+    #: ``True`` decays biases and norm gains as well (REPRO_CHECKLIST 3.3, fix F9).
+    decay_gains_biases: bool = False
 
     def __post_init__(self) -> None:
         self.no_decay_params = tuple(self.no_decay_params)

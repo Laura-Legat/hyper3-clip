@@ -32,8 +32,10 @@ SIGLIP_MEAN = (0.5, 0.5, 0.5)
 SIGLIP_STD = (0.5, 0.5, 0.5)
 
 Normalization = Literal["imagenet", "clip", "siglip"]
-#: Train presets shipped with this release; the paper recipe uses the only entry.
-TRAIN_PRESETS = ("tight_crop_color_jitter_gray",)
+#: Train presets. ``tight_crop_color_jitter_gray`` is the paper recipe;
+#: ``rrc_0.5`` is the shared MERU/HyCoCLIP augmentation of the baseline protocol
+#: (REPRO_CHECKLIST 1.2, fix F2).
+TRAIN_PRESETS = ("tight_crop_color_jitter_gray", "rrc_0.5")
 
 
 def normalization_stats(normalization: str) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
@@ -58,10 +60,25 @@ def build_train_transform(
     bicubic)`` -> ``ColorJitter(0.4, 0.4, 0.4, 0.1)`` with probability 0.8 ->
     ``RandomGrayscale(p=0.2)`` -> ``ToTensor`` -> ``Normalize``.  The crop's
     aspect-ratio range is torchvision's default ``(3/4, 4/3)``.
+
+    ``rrc_0.5`` is ``RandomResizedCrop(scale=(0.5, 1.0), bicubic)`` ->
+    ``ToTensor`` -> ``Normalize``: no colour jitter, no grayscale, no flip.
     """
-    if preset != "tight_crop_color_jitter_gray":
+    if preset not in TRAIN_PRESETS:
         raise ValueError(f"Unsupported train transform preset {preset!r}; expected one of {TRAIN_PRESETS}")
     mean, std = normalization_stats(normalization)
+    if preset == "rrc_0.5":
+        return transforms.Compose(
+            [
+                transforms.RandomResizedCrop(
+                    size=image_size,
+                    scale=(0.5, 1.0),
+                    interpolation=transforms.InterpolationMode.BICUBIC,
+                ),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=mean, std=std),
+            ]
+        )
     return transforms.Compose(
         [
             transforms.RandomResizedCrop(
