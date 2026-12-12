@@ -51,6 +51,7 @@ def inspect(config_path: str, overrides: list[str]) -> None:
         betas=config.training.betas,
         eps=config.optimizer.eps,
         no_decay_params=config.optimizer.no_decay_params,
+        decay_gains_biases=config.optimizer.decay_gains_biases,  # fix F9, as trainer.py passes it
     )
     scheduler = CosineWithWarmup(  # trainer.py:128-133
         optimizer,
@@ -112,12 +113,17 @@ def inspect(config_path: str, overrides: list[str]) -> None:
     width, layers = text_cfg.hidden_size, text_cfg.num_hidden_layers
     print(f"   target stds: tok 0.02, pos 0.01, attn in {width ** -0.5:.4f}, "
           f"attn out / mlp out {(2 * width * layers) ** -0.5:.4f}, mlp in {(2 * width) ** -0.5:.4f}")
+    inter = text_cfg.intermediate_size
+    print(f"   target bias (meru_init, nn.Linear default U(+-1/sqrt(fan_in)), std = bound/sqrt(3)): "
+          f"attn 0, mlp fc1 {width ** -0.5 / 3 ** 0.5:.4f} (|b| <= {width ** -0.5:.4f}), "
+          f"mlp fc2 {inter ** -0.5 / 3 ** 0.5:.4f} (|b| <= {inter ** -0.5:.4f})")
     with torch.no_grad():
         for name, param in model.text_encoder.named_parameters():
-            if param.ndim < 2:
-                continue
             if "embedding" in name or ".layers.0." in name:
-                print(f"   std {param.float().std().item():.4f}  {name}")
+                if param.ndim >= 2:
+                    print(f"   std {param.float().std().item():.4f}  {name}")
+                elif name.endswith(".bias") and "layer_norm" not in name:
+                    print(f"   std {param.float().std().item():.4f}  max|b| {param.abs().max().item():.4f}  {name}")
 
     print("\n== projections (2.3, 2.6)")
     with torch.no_grad():
